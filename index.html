@@ -1,0 +1,363 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover,user-scalable=no">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-title" content="おばけカメラ">
+<title>おばけカメラ</title>
+<style>
+*{box-sizing:border-box;-webkit-tap-highlight-color:transparent}
+html,body{margin:0;height:100%;background:#000;color:#fff;overflow:hidden;
+  font-family:-apple-system,"Hiragino Sans",sans-serif;-webkit-user-select:none;user-select:none}
+#view{position:fixed;inset:0;width:100%;height:100%;object-fit:cover}
+#cam{position:fixed;width:2px;height:2px;opacity:0;pointer-events:none}
+button{font:inherit;color:#fff;border:0}
+#ui{position:fixed;left:0;right:0;bottom:0;padding:14px 20px calc(24px + env(safe-area-inset-bottom));
+  background:linear-gradient(transparent,#000b);display:none}
+#modes{display:flex;width:200px;margin:0 auto 18px;background:#000a;border-radius:30px;padding:4px}
+#modes button{flex:1;padding:9px;border-radius:30px;background:none}
+#modes .on{background:#8b1e2d}
+#row{display:flex;justify-content:space-around;align-items:center}
+#row .small{width:58px;height:58px;border-radius:50%;background:#0009;font-size:25px}
+#shot{width:78px;height:78px;border-radius:50%;background:#fff;box-shadow:0 0 0 4px #0008,0 0 0 7px #fff}
+#shot.rec{background:#e02020;border-radius:22px}
+#start,#result{position:fixed;inset:0;display:flex;flex-direction:column;align-items:center;
+  justify-content:center;gap:18px;background:#000;padding:24px;text-align:center}
+#result{display:none}
+#start button,#result button{padding:14px 30px;border-radius:30px;background:#8b1e2d;font-size:17px}
+#result button.sub{background:#333}
+#media img,#media video{max-width:100%;max-height:68vh;border-radius:12px;-webkit-user-select:auto}
+#msg{min-height:1.5em;color:#ccc;font-size:14px}
+</style>
+</head>
+<body>
+<video id="cam" playsinline muted autoplay></video>
+<canvas id="view"></canvas>
+
+<div id="ui">
+  <div id="modes"><button id="mPhoto" class="on">写真</button><button id="mVideo">ビデオ</button></div>
+  <div id="row">
+    <button class="small" id="pick" aria-label="おばけの画像を選ぶ">👻</button>
+    <button id="shot" aria-label="撮影"></button>
+    <button class="small" id="again" aria-label="最初から">↻</button>
+  </div>
+</div>
+<input type="file" id="file" accept="image/*" hidden>
+
+<div id="start">
+  <h1>おばけカメラ</h1>
+  <button id="go">カメラを始める</button>
+  <div id="msg"></div>
+</div>
+
+<div id="result">
+  <div id="media"></div>
+  <button id="save">保存・共有</button>
+  <button id="close" class="sub">戻る</button>
+</div>
+
+<script type="module">
+// ===== 調整するところ =====
+const APPROACH_SEC = 14;   // 真後ろに来るまでの秒数
+const WAIT_SEC     = 2;    // 人が映ってから出現するまでの秒数
+const STEPS        = 5;    // 何回に分けて近づくか
+const DARKNESS     = 0.4;  // 近づいたときの背景の暗さ（0〜1）
+// ==========================
+
+const LIB = 'https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14';
+const MODEL = 'https://storage.googleapis.com/mediapipe-models/image_segmenter/selfie_segmenter/float16/latest/selfie_segmenter.tflite';
+
+const $ = id => document.getElementById(id);
+const cam = $('cam'), view = $('view'), ctx = view.getContext('2d');
+const mk = (w, h) => Object.assign(document.createElement('canvas'), {width: w, height: h});
+const lerp = (a, b, t) => a + (b - a) * t;
+const clamp = (v, a, b) => Math.max(a, Math.min(b, v));
+const smooth = (a, b, v) => { const t = clamp((v - a) / (b - a), 0, 1); return t * t * (3 - 2 * t); };
+
+let W, H, SW, SH, frame, fctx, person, pctx, small, sctx, mask, mctx, maskData;
+let segmenter, ghost = drawGhost();
+let head = null, present = false, lastSeen = 0;
+let elapsed = 0, alpha = 0, side = 1, prev = 0;
+let mode = 'photo', recorder = null, resultFile = null, resultURL = null;
+
+// 同じ場所に ghost.png（背景透過）があれば、それを使う
+{ const im = new Image(); im.onload = () => ghost = im; im.src = 'ghost.png'; }
+
+// ---------- 内蔵おばけ ----------
+function drawGhost() {
+  const c = mk(600, 1200), g = c.getContext('2d');
+  let seed = 7;
+  const rnd = () => (seed = (seed * 16807) % 2147483647) / 2147483647;
+
+  // 後ろ髪
+  g.fillStyle = '#0b0b0e';
+  g.beginPath();
+  g.moveTo(300, 50);
+  g.bezierCurveTo(130, 50, 150, 300, 135, 640);
+  g.lineTo(465, 640);
+  g.bezierCurveTo(450, 300, 470, 50, 300, 50);
+  g.fill();
+
+  // 白い着物
+  let gr = g.createLinearGradient(80, 0, 520, 0);
+  gr.addColorStop(0, '#70757a'); gr.addColorStop(.45, '#d4d7d6'); gr.addColorStop(1, '#666b70');
+  g.fillStyle = gr;
+  g.beginPath();
+  g.moveTo(245, 345);
+  g.bezierCurveTo(130, 370, 100, 480, 70, 800);
+  g.lineTo(100, 1200); g.lineTo(500, 1200); g.lineTo(530, 800);
+  g.bezierCurveTo(500, 480, 470, 370, 355, 345);
+  g.fill();
+  g.strokeStyle = 'rgba(45,50,55,.45)'; g.lineWidth = 5;
+  g.beginPath(); g.moveTo(245, 350); g.lineTo(345, 620);
+  g.moveTo(355, 350); g.lineTo(255, 620); g.stroke();
+  g.lineWidth = 3;
+  for (let i = 0; i < 14; i++) {
+    const x = 110 + i * 29;
+    g.beginPath(); g.moveTo(x, 650 + rnd() * 80);
+    g.quadraticCurveTo(x + rnd() * 30 - 15, 900, x + rnd() * 40 - 20, 1200); g.stroke();
+  }
+
+  // 首と顔
+  g.fillStyle = '#8d9693'; g.fillRect(262, 290, 76, 85);
+  gr = g.createRadialGradient(300, 190, 15, 300, 205, 145);
+  gr.addColorStop(0, '#dde3df'); gr.addColorStop(.7, '#a9b3af'); gr.addColorStop(1, '#5c6663');
+  g.fillStyle = gr;
+  g.beginPath(); g.ellipse(300, 205, 92, 128, 0, 0, Math.PI * 2); g.fill();
+
+  // 目
+  for (const x of [262, 338]) {
+    const e = g.createRadialGradient(x, 200, 3, x, 200, 36);
+    e.addColorStop(0, '#000'); e.addColorStop(.5, '#090507'); e.addColorStop(1, 'rgba(10,5,8,0)');
+    g.fillStyle = e; g.beginPath(); g.arc(x, 200, 36, 0, Math.PI * 2); g.fill();
+    g.fillStyle = '#f3f3ec'; g.beginPath(); g.arc(x, 201, 4, 0, Math.PI * 2); g.fill();
+  }
+  // 口
+  g.fillStyle = '#12070a';
+  g.beginPath(); g.ellipse(300, 285, 17, 25, 0, 0, Math.PI * 2); g.fill();
+
+  // 前に垂れた髪（片目が隠れかける）
+  for (let i = 0; i < 170; i++) {
+    const left = i % 5 < 3;
+    const x0 = 300 + (rnd() - .5) * 50;
+    const x1 = left ? 185 + rnd() * 72 : 365 + rnd() * 60;
+    g.strokeStyle = `rgba(${8 + rnd() * 20 | 0},${8 + rnd() * 18 | 0},${12 + rnd() * 20 | 0},.9)`;
+    g.lineWidth = 1.5 + rnd() * 4;
+    g.beginPath(); g.moveTo(x0, 62 + rnd() * 15);
+    g.bezierCurveTo(x1, 85, x1 + rnd() * 20 - 10, 300, x1 + rnd() * 50 - 25, 520 + rnd() * 220);
+    g.stroke();
+  }
+
+  // 足元を消す
+  g.globalCompositeOperation = 'destination-out';
+  gr = g.createLinearGradient(0, 780, 0, 1190);
+  gr.addColorStop(0, 'rgba(0,0,0,0)'); gr.addColorStop(1, '#000');
+  g.fillStyle = gr; g.fillRect(0, 780, 600, 420);
+  return c;
+}
+
+// ---------- 開始 ----------
+$('go').onclick = async () => {
+  $('go').disabled = true;
+  try {
+    $('msg').textContent = 'カメラを準備中…';
+    cam.srcObject = await navigator.mediaDevices.getUserMedia({
+      audio: false,
+      video: {facingMode: 'user', width: {ideal: 1280}, height: {ideal: 720}}
+    });
+    await cam.play();
+    $('msg').textContent = '人物認識を読み込み中…';
+    const {FilesetResolver, ImageSegmenter} = await import(LIB + '/vision_bundle.mjs');
+    const files = await FilesetResolver.forVisionTasks(LIB + '/wasm');
+    segmenter = await ImageSegmenter.createFromOptions(files, {
+      baseOptions: {modelAssetPath: MODEL, delegate: 'CPU'},
+      runningMode: 'VIDEO', outputConfidenceMasks: true, outputCategoryMask: false
+    });
+    setup();
+    $('start').style.display = 'none';
+    $('ui').style.display = 'block';
+    prev = performance.now();
+    requestAnimationFrame(loop);
+  } catch (e) {
+    cam.srcObject?.getTracks().forEach(t => t.stop());
+    $('msg').textContent = '開始できませんでした：' + e.message;
+    $('go').disabled = false;
+  }
+};
+
+function setup() {
+  W = 720; H = Math.round(W * innerHeight / innerWidth / 2) * 2;
+  SW = 192; SH = Math.round(SW * H / W);
+  view.width = W; view.height = H;
+  frame = mk(W, H); fctx = frame.getContext('2d');
+  person = mk(W, H); pctx = person.getContext('2d');
+  small = mk(SW, SH); sctx = small.getContext('2d', {willReadFrequently: true});
+}
+
+// ---------- 人物の切り抜き ----------
+function readMask(result) {
+  const m = result.confidenceMasks.at(-1), w = m.width, h = m.height;
+  const a = m.getAsFloat32Array();
+  if (!mask || mask.width !== w || mask.height !== h) {
+    mask = mk(w, h); mctx = mask.getContext('2d'); maskData = mctx.createImageData(w, h);
+  }
+  let total = 0, top = -1;
+  for (let y = 0; y < h; y++) {
+    let n = 0;
+    for (let x = 0; x < w; x++) {
+      const i = y * w + x;
+      maskData.data[i * 4 + 3] = smooth(.3, .7, a[i]) * 255;
+      if (a[i] > .5) n++;
+    }
+    total += n;
+    if (top < 0 && n > w * .06) top = y;
+  }
+  mctx.putImageData(maskData, 0, 0);
+
+  const now = performance.now();
+  if (total > w * h * .06 && top >= 0) {
+    lastSeen = now;
+    let l = 0, r = 0, rows = 0;
+    const end = Math.min(h, top + Math.round(h * .25));
+    for (let y = top + Math.round(h * .06); y < end; y++) {
+      let a0 = -1, a1 = -1;
+      for (let x = 0; x < w; x++) if (a[y * w + x] > .5) { if (a0 < 0) a0 = x; a1 = x; }
+      if (a0 >= 0) { l += a0; r += a1; rows++; }
+    }
+    if (rows) {
+      l /= rows; r /= rows;
+      const t = {x: (l + r) / 2 / w * W, w: (r - l) / w * W, y: top / h * H};
+      head = head ? {x: lerp(head.x, t.x, .2), w: lerp(head.w, t.w, .2), y: lerp(head.y, t.y, .2)} : t;
+    }
+  }
+  present = !!head && now - lastSeen < 1200;
+}
+
+// ---------- 毎フレーム ----------
+function loop(now) {
+  requestAnimationFrame(loop);
+  const dt = Math.min(.1, (now - prev) / 1000); prev = now;
+  if (cam.readyState < 2 || !cam.videoWidth) return;
+
+  // 鏡像にして画面いっぱいに描く
+  const s = Math.max(W / cam.videoWidth, H / cam.videoHeight);
+  const vw = cam.videoWidth * s, vh = cam.videoHeight * s;
+  fctx.setTransform(-1, 0, 0, 1, W, 0);
+  fctx.drawImage(cam, (W - vw) / 2, (H - vh) / 2, vw, vh);
+  sctx.drawImage(frame, 0, 0, SW, SH);
+  segmenter.segmentForVideo(small, now, readMask);
+
+  if (present) {
+    if (elapsed === 0) side = head.x < W / 2 ? 1 : -1;
+    elapsed += dt;
+  }
+  const visible = present && elapsed > WAIT_SEC;
+  alpha += ((visible ? 1 : 0) - alpha) * Math.min(1, dt * (visible ? 1.2 : 4));
+  if (!present && alpha < .02) { elapsed = 0; alpha = 0; }
+
+  // 止まる → スッと進む、を繰り返す
+  const p = clamp((elapsed - WAIT_SEC) / APPROACH_SEC, 0, 1) * STEPS;
+  const k = Math.floor(p);
+  const q = Math.min(1, (k + smooth(.55, 1, p - k)) / STEPS);
+
+  ctx.globalAlpha = 1;
+  ctx.drawImage(frame, 0, 0);
+  if (alpha > 0 && head) {
+    ctx.fillStyle = `rgba(0,3,12,${DARKNESS * q * alpha})`;
+    ctx.fillRect(0, 0, W, H);
+
+    const gh = lerp(H * .2, H * .95, Math.pow(q, 1.5));
+    const gw = gh * ghost.width / ghost.height;
+    const nearX = clamp(head.x + side * head.w * .62, W * .1, W * .9);
+    const gx = lerp(side > 0 ? W * .84 : W * .16, nearX, q) + Math.sin(now / 900) * 5;
+    const faceY = lerp(H * .42, head.y + H * .12, q);
+    ctx.save();
+    ctx.globalAlpha = alpha * lerp(.55, .97, q) * (Math.random() < .03 ? .5 : 1);
+    ctx.translate(gx, faceY);
+    ctx.rotate(-side * .12 * q);
+    ctx.drawImage(ghost, -gw / 2, -gh * .17, gw, gh);
+    ctx.restore();
+
+    // 人物を手前に重ねる
+    pctx.globalCompositeOperation = 'source-over';
+    pctx.clearRect(0, 0, W, H);
+    pctx.drawImage(mask, 0, 0, W, H);
+    pctx.globalCompositeOperation = 'source-in';
+    pctx.drawImage(frame, 0, 0);
+    ctx.drawImage(person, 0, 0);
+  }
+}
+
+// ---------- 操作 ----------
+const restart = () => { elapsed = 0; alpha = 0; };
+$('again').onclick = restart;
+$('pick').onclick = () => $('file').click();
+$('file').onchange = e => {
+  const f = e.target.files[0]; if (!f) return;
+  const im = new Image(), u = URL.createObjectURL(f);
+  im.onload = () => { ghost = im; restart(); URL.revokeObjectURL(u); };
+  im.src = u; e.target.value = '';
+};
+function setMode(m) {
+  if (recorder) return;
+  mode = m;
+  $('mPhoto').className = m === 'photo' ? 'on' : '';
+  $('mVideo').className = m === 'video' ? 'on' : '';
+}
+$('mPhoto').onclick = () => setMode('photo');
+$('mVideo').onclick = () => setMode('video');
+
+$('shot').onclick = () => {
+  if (mode === 'photo') {
+    view.toBlob(b => b && showResult(b, 'jpg'), 'image/jpeg', .93);
+    return;
+  }
+  if (recorder) { recorder.stop(); return; }
+  try {
+    const type = ['video/mp4', 'video/webm'].find(t => MediaRecorder.isTypeSupported(t));
+    const stream = view.captureStream(30), chunks = [];
+    recorder = new MediaRecorder(stream, {mimeType: type, videoBitsPerSecond: 6e6});
+    recorder.ondataavailable = e => e.data.size && chunks.push(e.data);
+    recorder.onstop = () => {
+      stream.getTracks().forEach(t => t.stop());
+      recorder = null; $('shot').className = '';
+      showResult(new Blob(chunks, {type}), type === 'video/mp4' ? 'mp4' : 'webm');
+    };
+    recorder.start(1000);
+    $('shot').className = 'rec';
+    restart();
+  } catch (e) {
+    recorder = null; $('shot').className = '';
+    alert('録画できませんでした：' + e.message);
+  }
+};
+
+function showResult(blob, ext) {
+  resultFile = new File([blob], `obake_${Date.now()}.${ext}`, {type: blob.type});
+  resultURL = URL.createObjectURL(blob);
+  const el = document.createElement(ext === 'jpg' ? 'img' : 'video');
+  if (ext !== 'jpg') { el.controls = true; el.playsInline = true; }
+  el.src = resultURL;
+  $('media').replaceChildren(el);
+  $('result').style.display = 'flex';
+}
+$('save').onclick = async () => {
+  if (navigator.canShare?.({files: [resultFile]})) {
+    try { await navigator.share({files: [resultFile]}); }
+    catch (e) { if (e.name !== 'AbortError') alert(e.message); }
+  } else {
+    Object.assign(document.createElement('a'), {href: resultURL, download: resultFile.name}).click();
+  }
+};
+$('close').onclick = () => {
+  $('result').style.display = 'none';
+  $('media').replaceChildren();
+  URL.revokeObjectURL(resultURL);
+};
+document.addEventListener('visibilitychange', () => {
+  if (!document.hidden && cam.srcObject) cam.play().catch(() => {});
+});
+</script>
+</body>
+</html>
